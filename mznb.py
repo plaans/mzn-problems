@@ -1,10 +1,12 @@
 from __future__ import annotations
 from argparse import ArgumentParser, ArgumentTypeError, Namespace, RawTextHelpFormatter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum, auto
 import logging
 from pathlib import Path
+from queue import SimpleQueue
 import subprocess
 import sys
 from typing import Optional
@@ -189,6 +191,17 @@ def is_mzn(path: Path) -> bool:
     return path.suffix == ".mzn"
 
 
+def positive_int(s: str) -> int:
+    """Ensure the input is a strictly positive integer."""
+    try:
+        n = int(s)
+    except ValueError:
+        raise ArgumentTypeError(f"{s} is not an integer")
+    if n < 1:
+        raise ArgumentTypeError(f"{s} is not strictly positive")
+    return n
+
+
 def input_mzn_dzn_dir(s: str) -> Path:
     """Ensure the input is either a mzn/dzn file or a directory."""
     path = Path(s)
@@ -205,8 +218,12 @@ def input_mzn_dzn_dir(s: str) -> Path:
     return path
 
 
-def test_instance(instance: Instance, driver: Driver, temp_dir: Path) -> Status:
-    """Execute a test on single instance."""
+def test_instance(instance: Instance, driver: Driver, temp_dir: Path, skip_precheck: bool = False) -> Status:
+    """Execute a test on single instance.
+
+    If `skip_precheck` is true, the instance check and the compilation are skipped.
+    Their errors are then reported by the resolution, which also checks and compiles the instance.
+    """
 
     # Clean temp directory
     for f in temp_dir.glob("*"):
@@ -228,25 +245,26 @@ def test_instance(instance: Instance, driver: Driver, temp_dir: Path) -> Status:
     for path, tmp_path in zip(instance.paths(), temp_instance.paths()):
         tmp_path.symlink_to(path.absolute())
 
-    # Check instance is valid
-    status, stderr = driver.check_instance(instance)
-    if status != CmdStatus.OK:
-        error_file.write_text(stderr)
-        logging.debug(stderr)
-        if status == CmdStatus.ERROR:
-            return Status.INSTANCE_ERROR
-        else:
-            return Status.INSTANCE_TIMEOUT
+    # Check instance is valid and compile it, unless skipped (the resolution does both anyway)
+    if not skip_precheck:
+        status, stderr = driver.check_instance(instance)
+        if status != CmdStatus.OK:
+            error_file.write_text(stderr)
+            logging.debug(stderr)
+            if status == CmdStatus.ERROR:
+                return Status.INSTANCE_ERROR
+            else:
+                return Status.INSTANCE_TIMEOUT
 
-    # Compile instance
-    status, stderr = driver.compile(instance, args.solver, flatzinc_file)
-    if status != CmdStatus.OK:
-        error_file.write_text(stderr)
-        logging.debug(stderr)
-        if status == CmdStatus.ERROR:
-            return Status.COMPILATION_ERROR
-        else:
-            return Status.COMPILATION_TIMEOUT
+        # Compile instance
+        status, stderr = driver.compile(instance, args.solver, flatzinc_file)
+        if status != CmdStatus.OK:
+            error_file.write_text(stderr)
+            logging.debug(stderr)
+            if status == CmdStatus.ERROR:
+                return Status.COMPILATION_ERROR
+            else:
+                return Status.COMPILATION_TIMEOUT
 
     # Solve instance
     status, stderr = driver.solve(instance, args.solver, solution_file)
@@ -307,11 +325,30 @@ def test_command(args: Namespace) -> None:
     status_count = {s:0 for s in Status}
     total_count = len(instances)
 
+    # Each worker uses its own temp directory, taken from (and given back to) a pool.
+    # With a single job, the temp directory is used directly as before.
+    if args.jobs == 1:
+        worker_dirs = [temp_dir]
+    else:
+        worker_dirs = [temp_dir / f"worker-{i}" for i in range(args.jobs)]
+    free_dirs: SimpleQueue[Path] = SimpleQueue()
+    for d in worker_dirs:
+        d.mkdir(exist_ok=True)
+        free_dirs.put(d)
+
+    def run(instance: Instance) -> Status:
+        worker_dir = free_dirs.get()
+        try:
+            return test_instance(instance, driver, worker_dir, args.skip_precheck)
+        finally:
+            free_dirs.put(worker_dir)
+
     # Run test on all instances
-    for instance in instances:
-        status = test_instance(instance, driver, temp_dir)
-        status_count[status] += 1
-        print(f"{status:^8}: {instance}")
+    # Results are printed in the order of the instances, whatever the number of jobs.
+    with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+        for instance, status in zip(instances, executor.map(run, instances)):
+            status_count[status] += 1
+            print(f"{status:^8}: {instance}", flush=True)
 
     end_time = datetime.now()
     exec_duration = end_time - start_time
@@ -406,6 +443,21 @@ if __name__ == "__main__":
         help="timeout in seconds (default: %(default)s)",
         type=float,
         metavar="T",
+    )
+
+    test_parser.add_argument(
+        "-j", "--jobs",
+        default=1,
+        help="number of instances tested in parallel (default: %(default)s)",
+        type=positive_int,
+        metavar="N",
+    )
+
+    test_parser.add_argument(
+        "--skip-precheck",
+        action="store_true",
+        help="skip the instance check and the compilation, whose errors are then reported by the resolution\n"
+        "(faster, but errors are reported as SOLV-ERR/SOLV-TIM instead of INST-*/COMP-*)",
     )
 
     test_parser.add_argument(

@@ -64,6 +64,15 @@ CHEC-TIM:    0   0.0%
  TOTAL  :  766
 ```
 
+### Solving faster
+Each instance is tested with four successive minizinc calls: instance check, compilation, resolution and solution check. Two options make the tests faster.
+ - `-j N` / `--jobs N` tests `N` instances in parallel. Results are still printed in the order of the instances. Each job uses its own subdirectory of the temp directory (`worker-0`, `worker-1`, ...).
+ - `--skip-precheck` skips the instance check and the compilation. Since the resolution also checks and compiles the instance, no error is missed, but they are reported as `SOLV-ERR`/`SOLV-TIM` instead of `INST-*`/`COMP-*`.
+
+```
+python mznb.py test -j $(nproc) --skip-precheck -r problems
+```
+
 ### Solving a specific problems
 To analyze what went wrong with a specific problem, use the following command.
 ```
